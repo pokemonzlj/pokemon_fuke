@@ -1,4 +1,4 @@
-#-*-coding:utf-8-*-
+# -*-coding:utf-8-*-
 """ADB设备基础操作模块"""
 from __future__ import division
 import os
@@ -13,9 +13,56 @@ from datetime import datetime
 
 class ADBDevice:
     """ADB设备基础操作类"""
+
+    DEFAULT_MUMU_MANAGER_DIR = r"D:\MuMuPlayer-12.0\nx_main"
     
     def __init__(self, device_id):
         self.device_id = device_id
+        self.mumu_manager_dir = os.environ.get(
+            "MUMU_MANAGER_DIR", self.DEFAULT_MUMU_MANAGER_DIR
+        )
+
+    def _adb(self, cmd):
+        """构造adb命令，自动处理device_id为空的情况"""
+        if self.device_id:
+            return "adb -s %s %s" % (self.device_id, cmd)
+        else:
+            return "adb %s" % cmd
+
+    def _reconnect_mumu(self):
+        """通过MuMuManager恢复模拟器的ADB连接。"""
+        command = "MuMuManager adb -v 0 connect"
+        print("ADB设备掉线，正在通过MuMuManager重新连接...")
+        try:
+            returncode = subprocess.Popen(
+                command,
+                cwd=self.mumu_manager_dir,
+                shell=True,
+            ).wait()
+        except OSError as error:
+            print("MuMuManager启动失败: %s" % error)
+            return False
+        if returncode != 0:
+            print("MuMuManager重连失败，退出码: %s" % returncode)
+            return False
+        # MuMuManager返回后给ADB服务一点时间刷新设备列表。
+        time.sleep(2)
+        return True
+
+    def _run_adb(self, cmd, stdout=None, reconnect=True, stderr=None):
+        """执行ADB命令；失败时重连MuMu并将原命令重试一次。"""
+        command = self._adb(cmd)
+        returncode = subprocess.Popen(
+            command, shell=True, stdout=stdout, stderr=stderr
+        ).wait()
+        if returncode == 0:
+            return True
+        if not reconnect or not self._reconnect_mumu():
+            return False
+        print("MuMu ADB已重连，重试命令: %s" % cmd.split()[0])
+        return subprocess.Popen(
+            command, shell=True, stdout=stdout, stderr=stderr
+        ).wait() == 0
 
     def _compare_histogram(self, pic1, pic2):
         """比较两张图片的直方图差异"""
@@ -23,31 +70,41 @@ class ADBDevice:
         hist2 = pic2.histogram()
         return math.sqrt(reduce(operator.add, list(map(lambda a,b: (a-b)**2, hist1, hist2)))/len(hist1))
 
-    def get_screenshot(self, path='pic'):
+    def get_screenshot(self, path='pic', quiet=False):
         """获取设备截图"""
         if path == 'pic':
             path = os.path.dirname(__file__) + '/pic'
         else:
             path = os.path.dirname(__file__) + '/target_pic'
-        subprocess.Popen(
-            'adb -s %s shell screencap -p /sdcard/DCIM/screenshot.png' % self.device_id).wait()
-        subprocess.Popen(
-            'adb -s %s pull /sdcard/DCIM/screenshot.png %s ' % (self.device_id, path),
-            stdout=subprocess.PIPE).wait()
-        print("Get current screenshot")
-        subprocess.Popen('adb -s %s shell rm /sdcard/DCIM/screenshot.png' % self.device_id).wait()
+        if not self._run_adb('shell screencap -p /sdcard/DCIM/screenshot.png'):
+            print("获取截图失败：ADB重连及重试均未成功")
+            return False
+        if not self._run_adb(
+                'pull /sdcard/DCIM/screenshot.png %s ' % path,
+                stdout=subprocess.DEVNULL if quiet else subprocess.PIPE,
+                stderr=subprocess.DEVNULL if quiet else None):
+            print("拉取截图失败：ADB重连及重试均未成功")
+            return False
+        if not quiet:
+            print("Get current screenshot")
+        self._run_adb('shell rm /sdcard/DCIM/screenshot.png', reconnect=False)
+        return True
 
     def get_pic(self):
         """获取带时间戳的设备截图（用于保存奖励等场景）"""
         path = os.path.dirname(__file__) + '/pic'
         timepic = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
-        subprocess.Popen(
-            'adb -s %s shell screencap -p /sdcard/DCIM/screenshot.png' % self.device_id).wait()
-        subprocess.Popen(
-            'adb -s %s pull /sdcard/DCIM/screenshot.png %s/%s.png ' % (self.device_id, path, timepic),
-            stdout=subprocess.PIPE).wait()
+        if not self._run_adb('shell screencap -p /sdcard/DCIM/screenshot.png'):
+            print("获取奖励截图失败：ADB重连及重试均未成功")
+            return False
+        if not self._run_adb(
+                'pull /sdcard/DCIM/screenshot.png %s/%s.png ' % (path, timepic),
+                stdout=subprocess.PIPE):
+            print("拉取奖励截图失败：ADB重连及重试均未成功")
+            return False
         print("Get reward screenshot")
-        subprocess.Popen('adb -s %s shell rm /sdcard/DCIM/screenshot.png' % self.device_id).wait()
+        self._run_adb('shell rm /sdcard/DCIM/screenshot.png', reconnect=False)
+        return True
 
     def cut_pic(self, left_up=(0, 63), right_down=(1080, 1620), target='', name='', resolution=(1080, 2400)):
         """裁剪截图，获取需要的小图片方便识别
@@ -157,61 +214,61 @@ class ADBDevice:
 
     def click(self, x=0, y=0, issubprocess=False):
         """点击指定坐标"""
+        cmd = self._adb("shell input tap %s %s" % (x, y))
         if issubprocess == False:
-            os.system("adb -s %s shell input tap %s %s" % (self.device_id, x, y))
+            os.system(cmd)
         elif issubprocess == True:
-            subprocess.call("adb -s %s shell input tap %s %s" % (self.device_id, x, y), shell=True)
+            subprocess.call(cmd, shell=True)
 
     def input(self, word=''):
         """输入文本"""
-        os.system("adb -s %s shell input text %s" % (self.device_id, word))
+        os.system(self._adb("shell input text %s" % word))
 
     def swipe(self, direction='up'):
         """滑动屏幕，支持方向：up/down/left/right/button/top"""
         direction = direction.lower().strip()
         if direction == 'up':
-            os.system("adb -s %s shell input swipe 700 1300 700 500 2000" % self.device_id)
+            os.system(self._adb("shell input swipe 700 1300 700 500 2000"))
         elif direction == 'down':
-            os.system("adb -s %s shell input swipe 700 500 700 1300 2000" % self.device_id)
+            os.system(self._adb("shell input swipe 700 500 700 1300 2000"))
         elif direction == 'left':
-            os.system("adb -s %s shell input swipe 880 620 580 620 2000" % self.device_id)
+            os.system(self._adb("shell input swipe 880 620 580 620 2000"))
         elif direction == 'right':
-            os.system("adb -s %s shell input swipe 580 620 880 620 2000" % self.device_id)
+            os.system(self._adb("shell input swipe 580 620 880 620 2000"))
         elif direction == 'button':
-            os.system("adb -s %s shell input swipe 700 1300 700 500 100" % self.device_id)
+            os.system(self._adb("shell input swipe 700 1300 700 500 100"))
         elif direction == 'top':
-            os.system("adb -s %s shell input swipe 700 500 700 1300 100" % self.device_id)
+            os.system(self._adb("shell input swipe 700 500 700 1300 100"))
         else:
             print("Wrong direction")
 
     def swipe_custom(self, x1, y1, x2, y2, steps=200):
         """自定义滑动，从(x1,y1)滑动到(x2,y2)"""
-        os.system("adb -s %s shell input swipe %s %s %s %s %s" % 
-                   (self.device_id, x1, y1, x2, y2, steps))
+        os.system(self._adb("shell input swipe %s %s %s %s %s" % (x1, y1, x2, y2, steps)))
 
     def open_notification_bar(self):
         """打开通知栏"""
-        os.system("adb -s %s shell input swipe 500 0 500 700 500" % self.device_id)
+        os.system(self._adb("shell input swipe 500 0 500 700 500"))
         time.sleep(1)
 
     def open_quick_settings_bar(self):
         """打开快捷设置栏"""
-        os.system("adb -s %s shell input swipe 500 0 500 700 500" % self.device_id)
+        os.system(self._adb("shell input swipe 500 0 500 700 500"))
         time.sleep(0.5)
-        os.system("adb -s %s shell input swipe 500 0 500 700 500" % self.device_id)
+        os.system(self._adb("shell input swipe 500 0 500 700 500"))
         time.sleep(1)
 
     def home(self):
         """按Home键"""
-        os.system("adb -s %s shell input keyevent 3" % self.device_id)
+        os.system(self._adb("shell input keyevent 3"))
 
     def back(self):
         """按返回键"""
-        os.system("adb -s %s shell input keyevent 4" % self.device_id)
+        os.system(self._adb("shell input keyevent 4"))
 
     def recent(self):
         """按最近任务键"""
-        os.system("adb -s %s shell input keyevent 20" % self.device_id)
+        os.system(self._adb("shell input keyevent 20"))
 
     def delay(self, seconds=1):
         """延时"""
