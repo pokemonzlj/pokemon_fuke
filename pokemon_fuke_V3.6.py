@@ -74,12 +74,15 @@ V3.5
 
 V3.6
 1.完善自动在线模式，增加定时领取体力和任务奖励、每日纯人机PVP对战
-2.增加世界树、天王酒馆、王者之路和好友体力的每日任务，记录部分任务完成状态
-3.增加自动抢矿，每隔6小时检查一次，优先选择胜率100%的矿位
+2.增加世界树、天王酒馆、王者之路和好友体力任务，记录部分任务完成状态；好友体力每天6点后和23点后各执行一次
+3.增加挖矿奖励领取和自动抢矿，每隔6小时检查一次，优先选择胜率100%的矿位
 4.优化PVP技能与精灵选择，识别技能克制、抵抗和无效状态
 5.合并并优化个体值加点模式，根据个体值上限和设置的阈值使用道具
 6.增加图鉴种族值采集与搜索功能，支持记录精灵及其特殊形态的数据
 7.优化游戏重启、掉线恢复以及签到、在线奖励等弹窗处理
+8.增加每日公会任务，自动领取奖励、金币捐献和训练加速，并记录完成状态
+9.增加好友小镇巡检，每隔6小时收取资源，并在牧场和钓鱼馆收获后重新开始生产
+10.截图默认静默输出，保留失败和异常提示
 
 """
 
@@ -1863,8 +1866,57 @@ class fuke(ADBDevice):
             self.collect_pokedex_mega_forms_from_table()
 
     def claim_mining_rewards(self):
-        """挂机挖矿领奖入口：待取得领奖页面截图后实现。"""
-        print('挖矿挂机领奖尚未实现，跳过一键领取')
+        """领取挂机奖励，并处理快速开矿和奖励确认窗口。"""
+        path = os.path.join(os.path.dirname(__file__), 'pic', 'screenshot.png')
+
+        def screenshot():
+            if not self.get_screenshot('pic', quiet=True):
+                print('挖矿领奖截图失败')
+                return None
+            return Image.open(path)
+
+        img = screenshot()
+        if img is None:
+            return False
+        buttons = self._find_ocr_text_centers(img, (480, 900, 800, 1040), '一键领取')
+        if not buttons:
+            print('矿洞页面未识别到一键领取')
+            return False
+        self.click(*buttons[0])
+        print('已点击挖矿一键领取')
+        self.delay(2)
+
+        quick_confirmed = False
+        reward_confirmed = False
+        for attempt in range(6):
+            img = screenshot()
+            if img is None:
+                return False
+            quick_buttons = self._find_ocr_text_centers(img, (800, 650, 1150, 820), '确认')
+            if quick_buttons and not quick_confirmed:
+                self.click(*quick_buttons[0])
+                quick_confirmed = True
+                print('已确认使用上次开矿设置')
+                self.delay(2)
+                continue
+            # 快速开矿弹窗遮住奖励窗口时，不能点击其背后的确定按钮。
+            if quick_buttons:
+                print('快速开矿确认窗口尚未关闭')
+            else:
+                reward_buttons = self._find_ocr_text_centers(img, (950, 820, 1450, 1000), '确定')
+                if reward_buttons and not reward_confirmed:
+                    self.click(*reward_buttons[0])
+                    reward_confirmed = True
+                    print('已确认挖矿奖励')
+                    self.delay(2)
+                    continue
+                mine_buttons = self._find_ocr_text_centers(img, (480, 900, 800, 1040), '一键领取')
+                if mine_buttons and (not quick_confirmed or reward_confirmed):
+                    print('挖矿领奖流程完成' if reward_confirmed else '当前没有可领取的挖矿奖励')
+                    return True
+            if attempt < 5:
+                self.delay(1)
+        print('未确认挖矿领奖流程结束，暂不开始抢矿')
         return False
 
     def _mining_win_rates(self, img):
@@ -2018,7 +2070,8 @@ class fuke(ADBDevice):
         if img is None or not click_word(img, (300, 350, 1000, 800), '挖矿'):
             return False
         self.delay(5)
-        self.claim_mining_rewards()  # 当前只是预留入口，不执行领取。
+        if not self.claim_mining_rewards():
+            return False
         for round_index in range(30):
             print(f'开始第{round_index + 1}轮抢矿')
             img = shot('读取矿洞当前体力')
@@ -2484,6 +2537,314 @@ class fuke(ADBDevice):
         print('王者之路任务完成，已退出')
         return True
 
+    def _town_resource_marker(self, img, box, color):
+        """在限定区域寻找小镇红色资源或绿色收获提示。"""
+        x1, y1, x2, y2 = box
+        rgb = np.array(img.convert('RGB').crop(box))
+        r, g, b = rgb[:, :, 0], rgb[:, :, 1], rgb[:, :, 2]
+        if color == 'green':
+            mask = (r > 110) & (r < 145) & (g > 205) & (g < 240) & (b > 65) & (b < 110)
+        else:
+            mask = (r > 220) & (g > 80) & (g < 175) & (b > 80) & (b < 180)
+        count, _, stats, centers = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
+        candidates = [i for i in range(1, count) if stats[i, cv2.CC_STAT_AREA] >= 1000]
+        if not candidates:
+            return None
+        index = max(candidates, key=lambda i: stats[i, cv2.CC_STAT_AREA])
+        return (x1 + int(centers[index][0]), y1 + int(centers[index][1]))
+
+    def inspect_friend_town(self):
+        """收取小镇资源，收获后重新开始放牧和捕鱼。"""
+        path = os.path.join(os.path.dirname(__file__), 'pic', 'screenshot.png')
+
+        def shot():
+            if not self.get_screenshot('pic'):
+                print('好友小镇截图失败')
+                return None
+            return Image.open(path)
+
+        def click_text(img, box, word, offset_y=0):
+            positions = self._find_ocr_text_centers(img, box, word)
+            if not positions:
+                print(f'好友小镇未识别到“{word}”')
+                return False
+            x, y = positions[0]
+            self.click(x, y + offset_y)
+            print(f'已点击{word}')
+            return True
+
+        def dismiss_harvest(img, required=False):
+            message = self._ocr_region(img, (850, 900, 1550, 1020)) or ''
+            if '点击任意' in message and '确定' in message:
+                self.click(1200, 950)
+                print('已关闭小镇收获窗口')
+                self.delay(2)
+                return shot()
+            if required:
+                print(f'未识别到小镇收获窗口: {message}')
+                return None
+            return img
+
+        self.swipe_custom(300, 600, 2100, 600, 100)
+        self.delay(2)
+        img = shot()
+        if img is None or not click_text(img, (1200, 450, 1600, 650), '精灵游乐场', -50):
+            return False
+        self.delay(5)
+        img = shot()
+        if img is None or not click_text(img, (250, 750, 600, 950), '好友小镇', -80):
+            return False
+        self.delay(5)
+        print('向左、向下滑动，前往小镇伐木场区域')
+        for _ in range(3):
+            self.swipe_custom(1950, 500, 400, 500, 400)
+            self.delay(1)
+            self.swipe_custom(1100, 250, 1100, 850, 400)
+            self.delay(1)
+        img = shot()
+        if img is None or not self._find_ocr_text_centers(img, (1350, 550, 1800, 750), '伐木场'):
+            print('未确认到达小镇伐木场区域')
+            return False
+        for name, position in [('木材', (1590, 280)), ('石头', (1825, 820))]:
+            self.click(*position)
+            print(f'已点击小镇{name}图标位置')
+            self.delay(2)
+            img = shot()
+            if img is None:
+                return False
+            img = dismiss_harvest(img)
+            if img is None:
+                return False
+
+        print('向右滑动，前往牧场和钓鱼馆区域')
+        for _ in range(3):
+            self.swipe_custom(400, 500, 1950, 500, 400)
+            self.delay(1)
+        img = shot()
+        if img is None:
+            return False
+        if (not self._find_ocr_text_centers(img, (1050, 750, 1450, 900), '牧场')
+                or not self._find_ocr_text_centers(img, (350, 950, 750, 1080), '钓鱼馆')):
+            print('未确认到达牧场和钓鱼馆区域')
+            return False
+
+        for name, marker_box, building, menu_box, action in [
+            ('牧场', (1100, 330, 1450, 600), (1260, 690), (1250, 650, 1550, 850), '放牧'),
+            ('钓鱼馆', (440, 620, 720, 850), (570, 820), (700, 900, 950, 1050), '开始捕鱼'),
+        ]:
+            marker = self._town_resource_marker(img, marker_box, 'green')
+            if marker is None:
+                print(f'{name}暂无可收获提示')
+                continue
+            self.click(*marker)
+            print(f'已收获{name}')
+            self.delay(2)
+            img = shot()
+            if img is None:
+                return False
+            img = dismiss_harvest(img, required=True)
+            if img is None:
+                return False
+            self.click(*building)
+            self.delay(2)
+            img = shot()
+            if img is None or not click_text(img, menu_box, action):
+                return False
+            self.delay(2)
+            img = shot()
+            if img is None:
+                return False
+            if name == '牧场':
+                if not self._find_ocr_text_centers(img, (1800, 930, 2100, 1050), '放牧'):
+                    print('未识别到放牧设置页面')
+                    return False
+                for _ in range(4):
+                    self.click(1825, 990)
+                    self.delay(0.5)
+                if not click_text(img, (1800, 930, 2100, 1050), '放牧'):
+                    return False
+            else:
+                if not self._find_ocr_text_centers(img, (700, 820, 1100, 950), '开始捕鱼'):
+                    print('未识别到捕鱼设置页面')
+                    return False
+                self.swipe_custom(1650, 737, 1650, 737, 5000)
+                self.delay(1)
+                img = shot()
+                if img is None or not click_text(img, (700, 820, 1100, 950), '开始捕鱼'):
+                    return False
+            self.delay(2)
+            img = shot()
+            if img is None:
+                return False
+
+        if (not self._find_ocr_text_centers(img, (1050, 750, 1450, 900), '牧场')
+                or not self._find_ocr_text_centers(img, (350, 950, 750, 1080), '钓鱼馆')):
+            print('未确认返回小镇场景')
+            return False
+        self.click(2100, 55)
+        self.delay(5)
+        img = shot()
+        if img is None or not self._find_ocr_text_centers(img, (250, 750, 600, 950), '好友小镇'):
+            print('未确认返回精灵游乐场')
+            return False
+        self.click(2090, 65)
+        self.delay(5)
+        print('好友小镇巡检完成，已返回主界面')
+        return True
+
+    def complete_daily_guild(self):
+        """领取公会奖励、金币捐献并为训练位加速，完成后退出公会。"""
+        path = os.path.join(os.path.dirname(__file__), 'pic', 'screenshot.png')
+
+        def shot():
+            if not self.get_screenshot('pic'):
+                print('公会任务截图失败')
+                return None
+            return Image.open(path)
+
+        def click_text(img, box, word, offset_y=0):
+            positions = self._find_ocr_text_centers(img, box, word)
+            if not positions:
+                print(f'公会任务未识别到“{word}”')
+                return False
+            x, y = min(positions, key=lambda p: p[1])
+            self.click(x, y + offset_y)
+            print(f'已点击公会{word}')
+            return True
+
+        def optional_reward(img):
+            positions = self._find_ocr_text_centers(img, (950, 820, 1450, 1000), '确定')
+            if positions:
+                self.click(*positions[0])
+                print('已确认公会奖励')
+                self.delay(2)
+                return shot()
+            return img
+
+        # 地图归位到最左端；进入后滑至公会地图最右端。
+        self.swipe_custom(300, 600, 2100, 600, 100)
+        self.delay(2)
+        img = shot()
+        if img is None or not click_text(img, (1700, 800, 2000, 950), '公会', -50):
+            return False
+        self.delay(5)
+        for _ in range(4):
+            self.swipe_custom(1900, 500, 500, 500, 300)
+            self.delay(1)
+        img = shot()
+        if img is None or not click_text(img, (1850, 930, 2050, 1070), '占领奖励'):
+            return False
+        self.delay(2)
+        img = shot()
+        if img is None:
+            return False
+        img = optional_reward(img)
+        if img is None or not click_text(img, (1100, 930, 1350, 1070), '称号榜'):
+            return False
+        self.delay(2)
+        img = shot()
+        if img is None or not click_text(img, (1600, 630, 2000, 800), '每日礼包一览'):
+            return False
+        self.delay(2)
+        img = shot()
+        if img is None or not click_text(img, (1350, 450, 1600, 630), '领取'):
+            return False
+        self.delay(2)
+        img = shot()
+        if img is None:
+            return False
+        img = optional_reward(img)
+        if img is None or not self._find_ocr_text_centers(img, (850, 20, 1550, 180), '训练师称号'):
+            print('未确认返回训练师称号页面')
+            return False
+        self.click(2015, 125)
+        self.delay(2)
+
+        img = shot()
+        if img is None or not click_text(img, (1550, 750, 1800, 930), '研究院', -50):
+            return False
+        self.delay(2)
+        img = shot()
+        if img is None or not click_text(img, (1000, 900, 1400, 1050), '一键捐献'):
+            return False
+        self.delay(2)
+        img = shot()
+        if img is None or not click_text(img, (700, 300, 1050, 450), '金币捐献', 100):
+            return False
+        self.delay(2)
+        img = shot()
+        if img is None:
+            return False
+        confirms = self._find_ocr_text_centers(img, (850, 500, 1150, 700), '确定')
+        if confirms:
+            self.click(*confirms[0])
+            print('已确认金币捐献')
+            self.delay(2)
+            img = shot()
+            if img is None:
+                return False
+        elif self._find_ocr_text_centers(img, (900, 800, 1400, 950), '捐献设置'):
+            print('未出现捐献确认弹窗，已确认捐献界面，按捐献步骤完成处理')
+        else:
+            print('未识别到捐献确认弹窗或捐献界面')
+            return False
+        if not self._find_ocr_text_centers(img, (900, 800, 1400, 950), '捐献设置'):
+            print('未确认返回捐献页面')
+            return False
+        self.click(1795, 125)
+        self.delay(2)
+        img = shot()
+        if img is None or not self._find_ocr_text_centers(img, (1000, 900, 1400, 1050), '一键捐献'):
+            print('未确认返回研究所')
+            return False
+        self.click(2015, 125)
+        self.delay(2)
+
+        img = shot()
+        if img is None or not click_text(img, (600, 750, 950, 930), '训练所', -50):
+            return False
+        self.delay(2)
+        img = shot()
+        if img is None:
+            return False
+        already_accelerated = self._find_ocr_text_centers(img, (1650, 280, 1950, 700), '已加速')
+        if not already_accelerated:
+            if not click_text(img, (1650, 300, 1950, 450), '加速'):
+                return False
+            self.delay(2)
+            img = shot()
+            if img is None:
+                return False
+            already_accelerated = self._find_ocr_text_centers(img, (1650, 280, 1950, 700), '已加速')
+        if already_accelerated:
+            print('训练位已显示“已加速”，按加速步骤完成处理')
+        else:
+            for index, position in enumerate(((540, 470), (1325, 470), (540, 750), (1325, 750))):
+                if index:
+                    img = shot()
+                if img is None or not self._find_ocr_text_centers(img, (700, 200, 1700, 310), '加速训练'):
+                    print('未确认训练加速页面，停止点击精灵')
+                    return False
+                self.click(*position)
+                print(f'已点击训练精灵{position}')
+                self.delay(1)
+            self.click(2015, 125)
+            self.delay(2)
+            img = shot()
+            if img is None or not self._find_ocr_text_centers(img, (1650, 300, 1950, 450), '加速'):
+                print('未确认返回训练位列表')
+                return False
+        self.click(2015, 125)
+        self.delay(2)
+        img = shot()
+        if img is None or not self._find_ocr_text_centers(img, (1850, 930, 2050, 1070), '占领奖励'):
+            print('未确认返回公会页面')
+            return False
+        self.click(2070, 70)
+        self.delay(5)
+        print('公会任务完成，已退出公会')
+        return True
+
     def collect_friend_stamina(self):
         """在好友页面依次赠送、领取体力并返回主界面。"""
         path = os.path.join(os.path.dirname(__file__), 'pic', 'screenshot.png')
@@ -2508,7 +2869,50 @@ class fuke(ADBDevice):
             return False
         self.delay(5)
         img = screenshot()
-        if img is None or not click_text(img, (600, 900, 850, 1080), '赠送体力'):
+        if img is None:
+            return False
+
+        # 发布清单确认框会遮住下方的“确定发布”，按顺序识别前景按钮。
+        popup_steps = [
+            ('好的', (850, 500, 1150, 700)),
+            ('确定发布', (1250, 650, 1550, 850)),
+            ('确定', (850, 550, 1150, 750)),
+            ('我知道了', (1000, 650, 1400, 850)),
+        ]
+        first = self._find_ocr_text_centers(img, popup_steps[0][1], popup_steps[0][0])
+        if first:
+            for index, (word, box) in enumerate(popup_steps):
+                positions = first if index == 0 else []
+                for attempt in range(3):
+                    if positions:
+                        break
+                    img = screenshot()
+                    if img is None:
+                        return False
+                    positions = self._find_ocr_text_centers(img, box, word)
+                    if not positions and attempt < 2:
+                        self.delay(1)
+                if not positions:
+                    print(f'好友清单弹窗未识别到“{word}”')
+                    return False
+                self.click(*positions[0])
+                print(f'已点击好友清单弹窗“{word}”')
+                self.delay(2)
+            img = screenshot()
+            if img is None:
+                return False
+        else:
+            # 也可能已经发布过，由系统直接展示“我的需求”。
+            positions = self._find_ocr_text_centers(img, popup_steps[3][1], '我知道了')
+            if positions:
+                self.click(*positions[0])
+                print('已关闭好友需求提示')
+                self.delay(2)
+                img = screenshot()
+                if img is None:
+                    return False
+
+        if not click_text(img, (600, 900, 850, 1080), '赠送体力'):
             return False
         self.delay(2)
         img = screenshot()
@@ -2580,8 +2984,21 @@ class fuke(ADBDevice):
                     or type(data.get('friend_pve_count', 0)) is not int
                     or not 0 <= data.get('friend_pve_count', 0) <= 5
                     or type(data.get('tavern_complete', False)) is not bool
-                    or type(data.get('kings_road_complete', False)) is not bool):
+                    or type(data.get('kings_road_complete', False)) is not bool
+                    or type(data.get('guild_complete', False)) is not bool):
                 raise ValueError(f'每日挂机记录无效: {day}')
+            entries = data.get('friend_stamina_entries', {})
+            if not isinstance(entries, dict):
+                raise ValueError(f'好友体力记录格式错误: {day}')
+            for slot, timestamp in entries.items():
+                try:
+                    recorded_at = datetime.fromisoformat(timestamp)
+                except (TypeError, ValueError) as e:
+                    raise ValueError(f'好友体力进入时间无效: {day}') from e
+                if (slot not in ('6点', '23点') or recorded_at.tzinfo is not None
+                        or recorded_at.strftime('%Y-%m-%d') != day
+                        or self._friend_stamina_slot(recorded_at) != slot):
+                    raise ValueError(f'好友体力时段记录无效: {day}')
         return records
 
     def _save_daily_online_records(self, path, records):
@@ -2608,6 +3025,30 @@ class fuke(ADBDevice):
                 timestamps.append(value)
         return not timestamps or (now - max(timestamps)).total_seconds() > 6 * 3600
 
+    def _friend_stamina_slot(self, now):
+        """返回当天当前生效的好友体力时段；不补跑已过去的时段。"""
+        if now.hour >= 23:
+            return '23点'
+        if now.hour >= 6:
+            return '6点'
+        return None
+
+    def _friend_town_due(self, records, now):
+        """检查最近一次成功巡检时间，跨日期也保持6小时间隔。"""
+        times = []
+        for progress in records.values():
+            value = progress.get('friend_town_completed_at')
+            if value is None:
+                continue
+            try:
+                timestamp = datetime.fromisoformat(value)
+            except (TypeError, ValueError) as e:
+                raise ValueError('好友小镇巡检时间格式错误') from e
+            if timestamp.tzinfo is not None:
+                raise ValueError('好友小镇巡检时间应为本地时间')
+            times.append(timestamp)
+        return not times or (now - max(times)).total_seconds() >= 6 * 3600
+
     def auto_online(self):
         """自动在线：定时重启、领取体力、监测好友PVE并在中午后自动PVP。"""
         from datetime import datetime
@@ -2617,7 +3058,6 @@ class fuke(ADBDevice):
         completed_pvp_date = None
         attempted_tavern_date = None
         attempted_kings_road_date = None
-        attempted_friend_stamina_date = None
         daily_records_path = os.path.join(os.path.dirname(__file__), 'daily_online_records.json')
         pending_daily_records = None
         self._auto_online_recovery_pending = False
@@ -2675,6 +3115,17 @@ class fuke(ADBDevice):
                 except (OSError, ValueError) as e:
                     print(f'每日挂机记录读取失败，跳过本轮任务以避免重复执行: {e}')
                     continue
+                if now.hour >= 6 and not daily_progress.get('guild_complete', False):
+                    print('开始执行每日公会任务')
+                    if not self._auto_online_task('公会任务', self.complete_daily_guild):
+                        continue
+                    daily_progress['guild_complete'] = True
+                    try:
+                        self._save_daily_online_records(daily_records_path, daily_records)
+                    except OSError as e:
+                        pending_daily_records = daily_records
+                        print(f'保存公会任务进度失败: {e}')
+                        continue
                 if now.hour >= 10 and attempted_tavern_date != current_date_key:
                     attempted_tavern_date = current_date_key
                     if daily_progress.get('tavern_complete'):
@@ -2710,11 +3161,23 @@ class fuke(ADBDevice):
                 now = datetime.now()
                 current_date_key = now.strftime('%Y-%m-%d')
                 daily_progress = daily_records.setdefault(current_date_key, {})
-                if now.hour >= 11 and attempted_friend_stamina_date != current_date_key:
-                    attempted_friend_stamina_date = current_date_key
-                    print('开始执行每日好友体力任务')
+                friend_slot = self._friend_stamina_slot(now)
+                friend_entries = daily_progress.get('friend_stamina_entries', {})
+                if friend_slot and friend_slot not in friend_entries:
+                    entered_at = datetime.now()
+                    print(f'开始执行好友体力任务：{friend_slot}时段')
                     if not self._auto_online_task('好友体力', self.collect_friend_stamina):
                         continue
+                    entry_day = entered_at.strftime('%Y-%m-%d')
+                    progress = daily_records.setdefault(entry_day, {})
+                    progress.setdefault('friend_stamina_entries', {})[friend_slot] = entered_at.isoformat(timespec='seconds')
+                    try:
+                        self._save_daily_online_records(daily_records_path, daily_records)
+                    except OSError as e:
+                        pending_daily_records = daily_records
+                        print(f'保存好友体力进入时间失败: {e}')
+                        continue
+                    print(f'已记录好友体力{friend_slot}时段进入时间: {entered_at:%Y-%m-%d %H:%M:%S}')
 
                 stamina_slot = self._get_stamina_claim_slot(now)
                 if stamina_slot and stamina_slot != completed_stamina_slot:
@@ -2764,6 +3227,26 @@ class fuke(ADBDevice):
                         print(f'保存抢矿完成时间失败: {e}')
                         continue
                     print(f'已记录抢矿完成时间: {completed_at:%Y-%m-%d %H:%M:%S}')
+
+                try:
+                    town_due = self._friend_town_due(daily_records, datetime.now())
+                except ValueError as e:
+                    print(f'无法判定好友小镇巡检间隔: {e}')
+                    town_due = False
+                if town_due:
+                    print('开始执行好友小镇巡检')
+                    if not self._auto_online_task('好友小镇', self.inspect_friend_town):
+                        continue
+                    completed_at = datetime.now()
+                    completed_day = completed_at.strftime('%Y-%m-%d')
+                    daily_records.setdefault(completed_day, {})['friend_town_completed_at'] = completed_at.isoformat(timespec='seconds')
+                    try:
+                        self._save_daily_online_records(daily_records_path, daily_records)
+                    except OSError as e:
+                        pending_daily_records = daily_records
+                        print(f'保存好友小镇巡检时间失败: {e}')
+                        continue
+                    print(f'已记录好友小镇巡检时间: {completed_at:%Y-%m-%d %H:%M:%S}')
 
                 # 自动PVP必须在当天12点档体力领取流程完成后启动。
                 now = datetime.now()

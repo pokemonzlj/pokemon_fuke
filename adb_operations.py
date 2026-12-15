@@ -70,8 +70,8 @@ class ADBDevice:
         hist2 = pic2.histogram()
         return math.sqrt(reduce(operator.add, list(map(lambda a,b: (a-b)**2, hist1, hist2)))/len(hist1))
 
-    def get_screenshot(self, path='pic', quiet=False):
-        """获取设备截图"""
+    def get_screenshot(self, path='pic', quiet=True):
+        """获取设备截图，默认隐藏成功时的 ADB 输出。"""
         if path == 'pic':
             path = os.path.dirname(__file__) + '/pic'
         else:
@@ -90,8 +90,8 @@ class ADBDevice:
         self._run_adb('shell rm /sdcard/DCIM/screenshot.png', reconnect=False)
         return True
 
-    def get_pic(self):
-        """获取带时间戳的设备截图（用于保存奖励等场景）"""
+    def get_pic(self, quiet=True):
+        """获取带时间戳的设备截图（用于保存奖励等场景）。"""
         path = os.path.dirname(__file__) + '/pic'
         timepic = datetime.now().strftime('%Y-%m-%d-%H-%M-%S')
         if not self._run_adb('shell screencap -p /sdcard/DCIM/screenshot.png'):
@@ -99,10 +99,12 @@ class ADBDevice:
             return False
         if not self._run_adb(
                 'pull /sdcard/DCIM/screenshot.png %s/%s.png ' % (path, timepic),
-                stdout=subprocess.PIPE):
+                stdout=subprocess.DEVNULL if quiet else subprocess.PIPE,
+                stderr=subprocess.DEVNULL if quiet else None):
             print("拉取奖励截图失败：ADB重连及重试均未成功")
             return False
-        print("Get reward screenshot")
+        if not quiet:
+            print("Get reward screenshot")
         self._run_adb('shell rm /sdcard/DCIM/screenshot.png', reconnect=False)
         return True
 
