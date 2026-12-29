@@ -37,7 +37,7 @@
 Set-Location E:\pokemon_fuke-master
 py -3.10 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install "numpy==1.26.4" "Pillow==11.1.0" "opencv-python==4.10.0.84" "opencv-contrib-python==4.10.0.84" "paddlepaddle==2.6.2" "paddleocr==2.9.1"
+.\.venv\Scripts\python.exe -m pip install "numpy" "Pillow" "opencv-python" "opencv-contrib-python" "paddlepaddle" "paddleocr"
 .\.venv\Scripts\python.exe -c "import cv2, numpy, PIL, paddle, paddleocr; print('OK')"
 ```
 
