@@ -90,6 +90,7 @@ V3.7
 3.扩展每天6点后的公会任务，挑战一次神兽守护并领取奖励，再进行一次公会冒险，未选精灵时自动选择并确认阵容
 4.增加挑战神殿日常，每天6点后挑战一次奇迹神殿的全能考验，等待15秒后若仍在战斗则开启自动战斗，结算领奖后退出
 5.分别记录神兽守护、公会冒险和挑战神殿的当天进度，避免重启后重复消耗次数
+6.公会任务结束后领取孵化精灵和温泉蛋，收集最多3次温泉精华，不足3次时22点后再检查一次
 
 """
 
@@ -275,7 +276,7 @@ class fuke(ADBDevice):
             print(f"精灵选择页OCR识别异常: {e}")
         return ''
 
-    def _find_ocr_text_centers(self, img, box, keyword):
+    def _find_ocr_text_centers(self, img, box, keyword, *, exact=False):
         """返回指定区域内包含关键词的OCR文字中心坐标。"""
         region = img.convert('RGB').crop(box)
         try:
@@ -290,7 +291,7 @@ class fuke(ADBDevice):
 
         for points, (text, confidence) in result[0]:
             normalized_text = re.sub(r'\s+', '', text)
-            if keyword not in normalized_text:
+            if keyword not in normalized_text or (exact and keyword != normalized_text):
                 continue
             center_x = int(sum(point[0] for point in points) / len(points) + box[0])
             center_y = int(sum(point[1] for point in points) / len(points) + box[1])
@@ -2850,8 +2851,118 @@ class fuke(ADBDevice):
             self.delay(2)
         return False
 
+    @staticmethod
+    def _guild_spring_due(progress, hour):
+        return hour >= 6 and (not progress.get('guild_spring_checked') or (
+            hour >= 22 and progress.get('guild_essence_count', 0) < 3
+            and not progress.get('guild_spring_evening')))
+
+    def _collect_guild_essence(self, shot, progress, save):
+        """逐屏查找蓝色领取按钮，已领取、已领完均不可点击。"""
+        previous = None
+        unchanged = 0
+        for _ in range(60):
+            img = shot()
+            if img is None or not self._find_ocr_text_centers(img, (960, 40, 1370, 190), '温泉精华'):
+                print('未确认温泉精华列表')
+                return False
+            count = progress.get('guild_essence_count', 0)
+            if count >= 3:
+                break
+            buttons = self._find_ocr_text_centers(img, (1490, 265, 1810, 713), '领取', exact=True)
+            for x, y in sorted(buttons, key=lambda p: p[1]):
+                r, g, b = np.asarray(img.crop((x-95, y-30, x+95, y+30)).convert('RGB')).T
+                if ((r < 125) & (g > 145) & (b > 205)).mean() < 0.25:
+                    continue
+                self.click(x, y)
+                for _ in range(3):
+                    self.delay(2)
+                    reward = shot()
+                    if reward is None:
+                        continue
+                    confirm = self._find_ocr_text_centers(reward, (990, 825, 1400, 995), '确定', exact=True)
+                    if confirm:
+                        self.click(*confirm[0])
+                        break
+                else:
+                    print('未确认温泉精华奖励，停止本次领取')
+                    return False
+                progress['guild_essence_count'] = count + 1
+                save()
+                print(f'今日已领取温泉精华 {count+1}/3 次')
+                self.delay(2)
+                previous, unchanged = None, 0
+                break
+            else:
+                # 比较列表本身，排除温泉背景动画和顶部精华总量。
+                rows = np.asarray(img.crop((610, 270, 1790, 710)).convert('L'), dtype=np.int16)
+                if previous is not None and np.mean(np.abs(rows - previous)) < 1.5:
+                    unchanged += 1
+                    if unchanged >= 2:
+                        print(f'温泉精华列表已到底，今日已领取 {count}/3 次')
+                        break
+                else:
+                    unchanged = 0
+                previous = rows
+                self.swipe_custom(1200, 660, 1200, 395, 800)
+                self.delay(2)
+        else:
+            print('温泉精华列表未确认到底')
+            return False
+        self.click(1792, 138)
+        self.delay(2)
+        return True
+
+    def _guild_spring(self, shot, progress, save):
+        """领取昨日孵化的精灵，领取新蛋并检查精华。"""
+        def find(img, box, word):
+            return self._find_ocr_text_centers(img, box, word) if img is not None else []
+
+        def next_page(buttons, wait=2):
+            if not buttons:
+                return None
+            self.click(*buttons[0])
+            self.delay(wait)
+            return shot()
+
+        spring = find(shot(), (770, 390, 1100, 545), '公会温泉')
+        if not spring:
+            print('未找到公会温泉入口')
+            return False
+        x, y = spring[0]
+        self.click(x, y-65)
+        self.delay(5)
+        img = shot()
+        if find(img, (780, 70, 1640, 225), '新精灵'):
+            img = next_page(find(img, (960, 830, 1380, 1010), '领取'))
+            if img is None:
+                return False
+            print('已点击领取昨日孵化精灵')
+        egg = find(img, (1390, 915, 1750, 1075), '领取蛋')
+        if egg:
+            img = next_page(egg)
+            img = next_page(find(img, (730, 635, 1100, 825), '领取蛋'))
+            img = next_page(find(img, (875, 525, 1180, 725), '确定'))
+            img = next_page(find(img, (990, 780, 1370, 970), '确定'))
+        if not find(img, (700, 925, 1600, 1060), '孵化中'):
+            print('未确认温泉蛋正在孵化')
+            return False
+        essence = find(img, (1520, 255, 1810, 400), '当前精华')
+        if not essence:
+            return False
+        if progress.get('guild_essence_count', 0) < 3:
+            self.click(*essence[0])
+            self.delay(2)
+            if not self._collect_guild_essence(shot, progress, save):
+                return False
+            if not find(shot(), (1520, 255, 1810, 400), '当前精华'):
+                return False
+        self.click(2060, 75)
+        self.delay(5)
+        return bool(find(shot(), (1850, 930, 2050, 1070), '占领奖励'))
+
     def complete_daily_guild(self, progress=None, save=None):
-        """完成公会奖励、捐献、训练、神兽守护及冒险后退出公会。"""
+        """完成公会日常后前往温泉，晚间补领时直接进入温泉。"""
         path = os.path.join(os.path.dirname(__file__), 'pic', 'screenshot.png')
 
         def shot():
@@ -2879,6 +2990,10 @@ class fuke(ADBDevice):
                 return shot()
             return img
 
+        if progress is None:
+            progress = {}
+        if save is None:
+            save = lambda: None
         # 地图归位到最左端；进入后滑至公会地图最右端。
         self.swipe_custom(300, 600, 2100, 600, 100)
         self.delay(2)
@@ -2889,6 +3004,25 @@ class fuke(ADBDevice):
         for _ in range(4):
             self.swipe_custom(1900, 500, 500, 500, 300)
             self.delay(1)
+        if not progress.get('guild_complete') and not progress.get('guild_core_complete'):
+            if not self._guild_core_tasks(shot, click_text, optional_reward, progress, save):
+                return False
+            progress['guild_core_complete'] = True
+            save()
+            for _ in range(4):
+                self.swipe_custom(1900, 500, 500, 500, 300)
+                self.delay(1)
+        if not self._guild_spring(shot, progress, save):
+            return False
+        self.click(2070, 70)
+        self.delay(5)
+        progress['guild_spring_checked'] = True
+        if datetime.now().hour >= 22:
+            progress['guild_spring_evening'] = True
+        print('公会温泉检查完成，已退出公会')
+        return True
+
+    def _guild_core_tasks(self, shot, click_text, optional_reward, progress, save):
         img = shot()
         if img is None or not click_text(img, (1850, 930, 2050, 1070), '占领奖励'):
             return False
@@ -2998,12 +3132,7 @@ class fuke(ADBDevice):
         if img is None or not self._find_ocr_text_centers(img, (1850, 930, 2050, 1070), '占领奖励'):
             print('未确认返回公会页面')
             return False
-        if not self._guild_left_tasks(shot, progress if progress is not None else {}, save or (lambda: None)):
-            return False
-        self.click(2070, 70)
-        self.delay(5)
-        print('公会任务完成，已退出公会')
-        return True
+        return self._guild_left_tasks(shot, progress, save)
 
     def collect_friend_stamina(self):
         """在好友页面依次赠送、领取体力并返回主界面。"""
@@ -3185,6 +3314,8 @@ class fuke(ADBDevice):
                     or type(data.get('kings_road_complete', False)) is not bool
                     or type(data.get('temple_complete', False)) is not bool
                     or type(data.get('temple_before', 0)) is not int
+                    or type(data.get('guild_essence_count', 0)) is not int
+                    or not 0 <= data.get('guild_essence_count', 0) <= 3
                     or type(data.get('guild_complete', False)) is not bool):
                 raise ValueError(f'每日挂机记录无效: {day}')
             entries = data.get('friend_stamina_entries', {})
@@ -3311,7 +3442,8 @@ class fuke(ADBDevice):
                 except (OSError, ValueError) as e:
                     print(f'每日挂机记录读取失败，跳过本轮任务以避免重复执行: {e}')
                     continue
-                if now.hour >= 6 and not daily_progress.get('guild_complete', False):
+                if now.hour >= 6 and (not daily_progress.get('guild_complete')
+                                      or self._guild_spring_due(daily_progress, now.hour)):
                     print('开始执行每日公会任务')
                     def run_guild():
                         return self.complete_daily_guild(
@@ -3319,6 +3451,7 @@ class fuke(ADBDevice):
                     if not self._auto_online_task('公会任务', run_guild):
                         continue
                     daily_progress['guild_complete'] = True
+                    daily_progress.pop('guild_core_complete', None)
                     try:
                         self._save_daily_online_records(daily_records_path, daily_records)
                     except OSError as e:
